@@ -53,7 +53,7 @@ from m5.objects import (
     X86SMBiosBiosInformation,
 )
 from m5.params import Latency
-from m5.util.convert import toMemorySize
+from m5.util.convert import anyToLatency, toMemorySize
 
 from ...isas import ISA
 from ...resources.resource import AbstractResource
@@ -82,9 +82,11 @@ class X86Board(AbstractSystemBoard, KernelDiskWorkload):
         cache_hierarchy: AbstractCacheHierarchy,
         cxl_memory: AbstractMemorySystem,
         is_asic: bool = True,
+        cxl_bridge_extra_latency: str = "0ns",
     ) -> None:
         self._cxl_memory_ptr = cxl_memory
         self._is_asic = is_asic
+        self._cxl_bridge_extra_latency = cxl_bridge_extra_latency
 
         super().__init__(
             clk_freq=clk_freq,
@@ -158,7 +160,16 @@ class X86Board(AbstractSystemBoard, KernelDiskWorkload):
             APIC_range_size = 1 << 12
 
             # Configure CXLBridge
-            self.bridge = CXLBridge(bridge_lat="50ns", proto_proc_lat="12ns", req_fifo_depth=128, resp_fifo_depth=128)
+            total_bridge_latency_ns = (
+                anyToLatency("50ns") +
+                anyToLatency(self._cxl_bridge_extra_latency)
+            ) * 1e9
+            self.bridge = CXLBridge(
+                bridge_lat=f"{total_bridge_latency_ns:.12g}ns",
+                proto_proc_lat="12ns",
+                req_fifo_depth=128,
+                resp_fifo_depth=128,
+            )
             self.bridge.mem_side_port = self.get_io_bus().cpu_side_ports
             self.bridge.cpu_side_port = (
                 self.get_cache_hierarchy().get_mem_side_port()

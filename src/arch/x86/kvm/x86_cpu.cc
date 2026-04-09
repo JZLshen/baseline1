@@ -817,6 +817,12 @@ X86KvmCPU::updateKvmStateSRegs()
 #undef APPLY_SEGMENT
 #undef APPLY_DTABLE
 
+    // APICBASE.BSP is synthesized in ISA::readMiscReg() for full-system x86.
+    // The generic SREG path above uses readMiscRegNoEffect(), which leaves
+    // the BSP bit cleared and can make recent Linux kernels collapse SMP
+    // topology to a single CPU.
+    sregs.apic_base = tc->readMiscReg(misc_reg::ApicBase);
+
     // Clear the interrupt bitmap
     memset(&sregs.interrupt_bitmap, 0, sizeof(sregs.interrupt_bitmap));
 

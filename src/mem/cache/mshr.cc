@@ -476,6 +476,12 @@ MSHR::handleSnoop(PacketPtr pkt, Counter _order)
     // matching the conditions checked in Cache::handleSnoop
     const bool will_respond = isPendingModified() && pkt->needsResponse() &&
         !pkt->isClean();
+    // Clean invalidating cache-maintenance snoops do not get a direct cache
+    // response here, but they still must be deferred until the in-service
+    // writable transaction completes. Otherwise the regular snoop path can
+    // invalidate the resident block before a no-data UpgradeResp arrives.
+    const bool defer_regular_snoop =
+        will_respond || (isPendingModified() && pkt->req->isCacheInvalidate());
     if (isPendingModified() || pkt->isInvalidate()) {
         // We need to save and replay the packet in two cases:
         // 1. We're awaiting a writable copy (Modified or Exclusive),
@@ -519,7 +525,9 @@ MSHR::handleSnoop(PacketPtr pkt, Counter _order)
             // destination xbar will respond to this request, but to
             // do so it needs to know if it should wait for the
             // WriteCleanReq
-            pkt->setSatisfied();
+            if (!pkt->satisfied()) {
+                pkt->setSatisfied();
+            }
         }
 
         targets.add(cp_pkt, curTick(), _order, Target::FromSnoop,
@@ -541,7 +549,7 @@ MSHR::handleSnoop(PacketPtr pkt, Counter _order)
         pkt->setHasSharers();
     }
 
-    return will_respond;
+    return defer_regular_snoop;
 }
 
 MSHR::TargetList

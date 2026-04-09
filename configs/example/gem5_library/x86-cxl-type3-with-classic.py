@@ -37,14 +37,20 @@ Usage
 
 ```
 scons build/X86/gem5.opt -j21
-./build/X86/gem5.opt configs/example/gem5_library/x86-cxl-run.py
+./build/X86/gem5.opt configs/example/gem5_library/x86-cxl-type3-with-classic.py \
+    --kernel /path/to/vmlinux \
+    --disk-image /path/to/parsec.img
 ```
 """
 import argparse
+from pathlib import Path
 import m5
+from m5.util.convert import anyToLatency
 from gem5.utils.requires import requires
 from gem5.components.boards.x86_board import X86Board
 from gem5.components.memory.single_channel import DIMM_DDR5_4400, SingleChannelDDR4_3200
+from gem5.components.memory.simple import SingleChannelSimpleMemory
+from gem5.components.processors.simple_processor import SimpleProcessor
 from gem5.components.processors.simple_switchable_processor import SimpleSwitchableProcessor
 from gem5.components.processors.cpu_types import CPUTypes
 from gem5.components.cachehierarchies.classic.private_l1_private_l2_shared_l3_cache_hierarchy import (
@@ -57,6 +63,14 @@ from gem5.resources.resource import DiskImageResource, KernelResource
 
 # Check ensures the gem5 binary is compiled to X86.
 requires(isa_required=ISA.X86)
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_KERNEL = REPO_ROOT / "files" / "vmlinux"
+DEFAULT_DISK_IMAGE = REPO_ROOT / "files" / "parsec.img"
+LEGACY_BENCH_ROOT = "/home/cxl_benchmark"
+SIMPLE_CXL_LATENCY = "30ns"
+SIMPLE_CXL_LATENCY_VAR = "0ns"
+SIMPLE_CXL_BANDWIDTH = "12.8GiB/s"
 
 # Argument Parsing
 parser = argparse.ArgumentParser(description='CXL system parameters.')
@@ -74,10 +88,118 @@ parser.add_argument('--test_cmd', type=str, choices=test_choices,
 parser.add_argument('--num_cpus', type=int, default=1, help='Number of CPUs')
 parser.add_argument('--cpu_type', type=str, choices=['TIMING', 'O3'], 
                     default='TIMING', help='CPU type')
+parser.add_argument('--boot_cpu', type=str, choices=['KVM', 'ATOMIC'],
+                    default='KVM',
+                    help='Boot CPU type before switching.')
+parser.add_argument(
+    '--terminal-port',
+    type=int,
+    default=0,
+    help='Host TCP port exposed by the guest COM1 terminal. Use 0 to keep the default file-backed serial log.',
+)
 parser.add_argument('--cxl_mem_type', type=str, choices=['Simple', 'DRAM'], 
                     default='DRAM', help='CXL memory type')
+parser.add_argument(
+    '--cxl-bridge-extra-latency',
+    type=str,
+    default='0ns',
+    help='Extra latency added to the Classic-mode host CXL bridge. Default: 0ns',
+)
+parser.add_argument('--kernel', type=str,
+                    default='',
+                    help='Path to kernel image (vmlinux).')
+parser.add_argument('--disk-image', type=str,
+                    default='',
+                    help='Path to disk image.')
+parser.add_argument(
+    '--workload-cmd',
+    type=str,
+    default='',
+    help='Guest command sequence written to readfile. Mutually exclusive with --workload-file.',
+)
+parser.add_argument(
+    '--workload-file',
+    type=str,
+    default='',
+    help='Optional host file whose contents are written to readfile. Mutually exclusive with --workload-cmd and overrides legacy --test_cmd fallback.',
+)
+parser.add_argument(
+    '--readfile-path',
+    type=str,
+    default='',
+    help='Optional host readfile path used directly by the guest via m5 readfile. Mutually exclusive with --workload-file and --workload-cmd.',
+)
+parser.add_argument(
+    '--checkpoint-boot',
+    action='store_true',
+    help='Boot with the fast boot CPU, execute a checkpoint-prep runscript, and exit after checkpoint generation.',
+)
+parser.add_argument(
+    '--checkpoint-boot-script',
+    type=str,
+    default='',
+    help='Optional host script used instead of configs/boot/hack_back_ckpt.rcS when --checkpoint-boot is set.',
+)
+parser.add_argument(
+    '--restore-checkpoint',
+    type=str,
+    default='',
+    help='Restore from a checkpoint directory and start directly with --cpu_type cores.',
+)
+parser.add_argument(
+    '--disable-workload',
+    action='store_true',
+    help='Boot or restore without auto-running any readfile workload.',
+)
 
 args = parser.parse_args()
+
+if args.workload_file and args.workload_cmd:
+    parser.error("--workload-file and --workload-cmd are mutually exclusive")
+if args.readfile_path and (args.workload_file or args.workload_cmd):
+    parser.error("--readfile-path is mutually exclusive with --workload-file and --workload-cmd")
+if args.checkpoint_boot and args.restore_checkpoint:
+    parser.error("--checkpoint-boot and --restore-checkpoint are mutually exclusive")
+if args.disable_workload and (
+    args.workload_file
+    or args.workload_cmd
+    or args.checkpoint_boot
+):
+    parser.error(
+        "--disable-workload is mutually exclusive with "
+        "--workload-file/--workload-cmd/--checkpoint-boot"
+    )
+
+kernel_path = Path(args.kernel) if args.kernel else DEFAULT_KERNEL
+disk_image_path = Path(args.disk_image) if args.disk_image else DEFAULT_DISK_IMAGE
+restore_checkpoint = Path(args.restore_checkpoint) if args.restore_checkpoint else None
+checkpoint_boot_script = (
+    Path(args.checkpoint_boot_script)
+    if args.checkpoint_boot_script
+    else REPO_ROOT / "configs" / "boot" / "hack_back_ckpt.rcS"
+)
+readfile_path = Path(args.readfile_path) if args.readfile_path else None
+
+if not kernel_path.exists():
+    parser.error(
+        f"kernel image not found: {kernel_path}. Pass --kernel explicitly."
+    )
+if not disk_image_path.exists():
+    parser.error(
+        "disk image not found: "
+        f"{disk_image_path}. Pass --disk-image explicitly."
+    )
+if restore_checkpoint is not None and not restore_checkpoint.exists():
+    parser.error(f"checkpoint directory not found: {restore_checkpoint}")
+if args.checkpoint_boot and not checkpoint_boot_script.exists():
+    parser.error(f"checkpoint boot script not found: {checkpoint_boot_script}")
+if readfile_path is not None and not readfile_path.exists():
+    parser.error(f"readfile path not found: {readfile_path}")
+
+
+def add_latency(base_latency: str, extra_latency: str) -> str:
+    total_seconds = anyToLatency(base_latency) + anyToLatency(extra_latency)
+    return f"{total_seconds * 1e9:.12g}ns"
 
 # Setup Classic MESI Three Level Cache Hierarchy
 cache_hierarchy = PrivateL1PrivateL2SharedL3CacheHierarchy(
@@ -93,23 +215,46 @@ cache_hierarchy = PrivateL1PrivateL2SharedL3CacheHierarchy(
 
 # Setup system memory and CXL memory
 memory = DIMM_DDR5_4400(size="3GB")
-cxl_dram = DIMM_DDR5_4400(size="8GB")
-if args.is_asic == 'False':
-    cxl_dram = SingleChannelDDR4_3200(size="8GB")
+if args.cxl_mem_type == 'Simple':
+    cxl_dram = SingleChannelSimpleMemory(
+        latency=SIMPLE_CXL_LATENCY,
+        latency_var=SIMPLE_CXL_LATENCY_VAR,
+        bandwidth=SIMPLE_CXL_BANDWIDTH,
+        size="8GB",
+    )
+else:
+    cxl_dram = DIMM_DDR5_4400(size="8GB")
+    if args.is_asic == 'False':
+        cxl_dram = SingleChannelDDR4_3200(size="8GB")
 
 # Setup Processor
-# Using KVM for fast boot, then switching to Timing/O3
-# If KVM cannot be used, you can boot from ATOMIC.
-processor = SimpleSwitchableProcessor(
-    starting_core_type=CPUTypes.KVM,
-    switch_core_type=CPUTypes.O3 if args.cpu_type == 'O3' else CPUTypes.TIMING,
-    isa=ISA.X86,
-    num_cores=args.num_cpus,
-)
+timing_cpu_type = CPUTypes.O3 if args.cpu_type == 'O3' else CPUTypes.TIMING
+boot_cpu_type = CPUTypes.KVM if args.boot_cpu == 'KVM' else CPUTypes.ATOMIC
 
-# Here we tell the KVM CPU (the starting CPU) not to use perf.
-for proc in processor.start:
-    proc.core.usePerf = False
+if restore_checkpoint is not None:
+    processor = SimpleProcessor(
+        cpu_type=timing_cpu_type,
+        isa=ISA.X86,
+        num_cores=args.num_cpus,
+    )
+elif args.checkpoint_boot:
+    processor = SimpleProcessor(
+        cpu_type=boot_cpu_type,
+        isa=ISA.X86,
+        num_cores=args.num_cpus,
+    )
+else:
+    processor = SimpleSwitchableProcessor(
+        starting_core_type=boot_cpu_type,
+        switch_core_type=timing_cpu_type,
+        isa=ISA.X86,
+        num_cores=args.num_cpus,
+    )
+
+# Only KVM cores expose `usePerf`.
+for core in processor.get_cores():
+    if core.is_kvm_core():
+        core.core.usePerf = False
 
 # Here we setup the board and CXL device memory size. The X86Board allows for Full-System X86 simulations.
 board = X86Board(
@@ -118,8 +263,11 @@ board = X86Board(
     memory=memory,
     cache_hierarchy=cache_hierarchy,
     cxl_memory=cxl_dram,
-    is_asic=(args.is_asic == 'True')
+    is_asic=(args.is_asic == 'True'),
+    cxl_bridge_extra_latency=args.cxl_bridge_extra_latency,
 )
+if args.terminal_port > 0:
+    board.pc.com_1.device.port = args.terminal_port
 
 # Here we set the Full System workload.
 # The `set_kernel_disk_workload` function for the X86Board takes a kernel, a
@@ -130,30 +278,90 @@ board = X86Board(
 # TIMING/O3 and continue the simulation to run the command. After simulation
 # has ended you may inspect `m5out/board.pc.com_1.device` to see the echo
 # output.
-command = (
-    "m5 exit;"
-    + "numactl -H;"
-    + "m5 resetstats;"
-    # + "/home/cxl_benchmark/" + args.test_cmd + ";"
-    + "numactl -N 0 -m 1 /home/test_code/simple_test;"
-)
+command = None
+if args.disable_workload:
+    command = None
+elif readfile_path is not None:
+    command = None
+elif args.checkpoint_boot:
+    command = checkpoint_boot_script.read_text(encoding="utf-8")
+elif args.workload_file:
+    workload_path = Path(args.workload_file)
+    if not workload_path.exists():
+        parser.error(
+            f"workload file not found: {workload_path}. Pass a valid --workload-file."
+        )
+    if not workload_path.is_file():
+        parser.error(f"workload file is not a regular file: {workload_path}")
+    try:
+        command = workload_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        parser.error(f"failed to read workload file {workload_path}: {exc}")
+elif args.workload_cmd:
+    command = args.workload_cmd
+else:
+    command = (
+        "m5 exit;"
+        + "numactl -H;"
+        + "m5 resetstats;"
+        + f"bash {LEGACY_BENCH_ROOT}/{args.test_cmd};"
+        + "m5 exit"
+    )
 
-# Please modify the paths of kernel and disk_image according to the location of your files.
 board.set_kernel_disk_workload(
-    kernel=KernelResource(local_path='/home/xxx/code/fs_image/vmlinux'),
-    disk_image=DiskImageResource(local_path='/home/xxx/code/fs_image/parsec.img'),
+    kernel=KernelResource(local_path=str(kernel_path)),
+    disk_image=DiskImageResource(local_path=str(disk_image_path)),
+    readfile=str(readfile_path) if readfile_path is not None else None,
     readfile_contents=command,
+    checkpoint=restore_checkpoint,
+    # Avoid mwait-related guest idle crashes after switching off boot cores.
+    kernel_args=board.get_default_kernel_args() + ["idle=poll"],
 )
 
-simulator = Simulator(
-    board=board,
-    on_exit_event={
-        ExitEvent.EXIT: (func() for func in [processor.switch])
-    },
-)
+
+def checkpoint_then_exit_generator():
+    checkpoint_dir = Path(m5.options.outdir)
+    while True:
+        m5.checkpoint((checkpoint_dir / f"cpt.{m5.curTick()}").as_posix())
+        yield True
+
+
+def switch_then_exit_generator():
+    switched = False
+    while True:
+        if not switched:
+            processor.switch()
+            switched = True
+            yield False
+        else:
+            yield True
+
+if restore_checkpoint is not None or args.checkpoint_boot:
+    simulator = Simulator(
+        board=board,
+        on_exit_event={
+            ExitEvent.CHECKPOINT: checkpoint_then_exit_generator(),
+        },
+    )
+else:
+    simulator = Simulator(
+        board=board,
+        on_exit_event={
+            ExitEvent.EXIT: switch_then_exit_generator(),
+            ExitEvent.CHECKPOINT: checkpoint_then_exit_generator(),
+        },
+    )
 
 print("Running the simulation Classic MESI Three Level protocol...")
-print("Using KVM cpu for boot")
+if restore_checkpoint is not None:
+    print(
+        "Restoring from checkpoint "
+        f"{restore_checkpoint} with {args.cpu_type} cores"
+    )
+elif args.checkpoint_boot:
+    print(f"Using {args.boot_cpu} cpu for boot/checkpoint generation")
+else:
+    print(f"Using {args.boot_cpu} cpu for boot")
 
 m5.stats.reset()
 

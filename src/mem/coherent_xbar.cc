@@ -388,22 +388,33 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
         PacketPtr deferred_rsp = pkt->isWrite() ? nullptr : pkt;
         auto cmo_lookup = outstandingCMO.find(pkt->id);
         if (cmo_lookup != outstandingCMO.end()) {
-            // the cache clean request has already reached this xbar
-            respond_directly = true;
             if (pkt->isWrite()) {
                 rsp_pkt = cmo_lookup->second;
-                assert(rsp_pkt);
+                if (!rsp_pkt) {
+                    // A prior WriteClean for this cache-maintenance
+                    // operation has already reached the destination xbar.
+                    // Keep waiting for the matching clean request rather
+                    // than consuming a null deferred response pointer.
+                    respond_directly = false;
+                } else {
+                    // the cache clean request has already reached this xbar
+                    respond_directly = true;
 
-                // determine the destination
-                const auto route_lookup = routeTo.find(rsp_pkt->req);
-                assert(route_lookup != routeTo.end());
-                rsp_port_id = route_lookup->second;
-                assert(rsp_port_id != InvalidPortID);
-                assert(rsp_port_id < respLayers.size());
-                // remove the request from the routing table
-                routeTo.erase(route_lookup);
+                    // determine the destination
+                    const auto route_lookup = routeTo.find(rsp_pkt->req);
+                    assert(route_lookup != routeTo.end());
+                    rsp_port_id = route_lookup->second;
+                    assert(rsp_port_id != InvalidPortID);
+                    assert(rsp_port_id < respLayers.size());
+                    // remove the request from the routing table
+                    routeTo.erase(route_lookup);
+                    outstandingCMO.erase(cmo_lookup);
+                }
+            } else {
+                // the cache clean request has already reached this xbar
+                respond_directly = true;
+                outstandingCMO.erase(cmo_lookup);
             }
-            outstandingCMO.erase(cmo_lookup);
         } else {
             respond_directly = false;
             outstandingCMO.emplace(pkt->id, deferred_rsp);

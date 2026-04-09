@@ -1095,7 +1095,9 @@ Cache::handleSnoop(PacketPtr pkt, CacheBlk *blk, bool is_timing,
             // If the request was satisfied by snooping the cache
             // above, mark the original packet as satisfied too.
             if (snoopPkt.satisfied()) {
-                pkt->setSatisfied();
+                if (!pkt->satisfied()) {
+                    pkt->setSatisfied();
+                }
             }
 
             // Copy over flags from the snoop response to make sure we
@@ -1132,7 +1134,9 @@ Cache::handleSnoop(PacketPtr pkt, CacheBlk *blk, bool is_timing,
             } else {
                 doWritebacksAtomic(writebacks);
             }
-            pkt->setSatisfied();
+            if (!pkt->satisfied()) {
+                pkt->setSatisfied();
+            }
         }
     } else if (!blk_valid) {
         DPRINTF(CacheVerbose, "%s: snoop miss for %s\n", __func__,

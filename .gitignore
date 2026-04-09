@@ -41,3 +41,9 @@ Doxygen.config
 typings
 include/cxl_benchmark/lmbench3
 /output
+/files
+/exp
+/.tmp_*
+/tmp_*
+/.venv-*
+/tools/__pycache__/
